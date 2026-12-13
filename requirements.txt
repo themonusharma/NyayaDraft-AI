@@ -1,0 +1,15 @@
+streamlit
+streamlit-mic-recorder
+pymupdf
+python-docx
+faiss-cpu
+sentence-transformers
+rank-bm25
+groq
+pydantic
+python-dotenv
+langfuse
+fastapi
+uvicorn
+python-multipart
+numpy

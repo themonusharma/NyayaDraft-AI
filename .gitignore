@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+.deepeval/
+golden_dataset.json
+run_evals.py
+.DS_Store
+
