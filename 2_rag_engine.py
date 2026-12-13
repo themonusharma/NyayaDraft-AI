@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import pickle
 import faiss
@@ -13,18 +14,19 @@ from langfuse import observe, Langfuse
 
 load_dotenv()
 
-# Configuration
 FAISS_INDEX_PATH = "data/bns_faiss.index"
 CHUNKS_PATH = "data/bns_chunks.pkl"
-GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+GROQ_MODELS = [
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b"
+]
 WHISPER_MODEL = "whisper-large-v3-turbo"
 EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 
-# Initialize Clients
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 langfuse_client = Langfuse()
 
-# Pydantic Schemas for Strict Grounding
 class ApplicableSection(BaseModel):
     bns_section: str = Field(
         description="NEW BNS 2023 section number ONLY (e.g., '303(2)', '305(a)', '309(4)', '329(3)', '351(2)', '103(1)', '318(4)'). NEVER put old IPC numbers here."
@@ -37,7 +39,8 @@ class LegalAnalysisResponse(BaseModel):
     mode: str = Field(description="Either 'NEW_CASE' or 'FIR_AUDIT'")
     target_language: str = Field(description="Output language: 'English' or 'Hindi'")
     applicable_bns_sections: List[ApplicableSection] = Field(
-        description="List of applicable NEW BNS 2023 sections with repealed IPC mapping and reasoning"
+        default_factory=list,
+        description="List of applicable NEW BNS 2023 sections. Return an empty list [] if the dispute is purely civil with no criminal offence."
     )
     fir_audit_findings: Optional[str] = Field(
         default=None,
@@ -53,6 +56,14 @@ class LegalAnalysisResponse(BaseModel):
         default_factory=list,
         description="Top retrieved legal text chunks used for grounding"
     )
+
+def extract_clean_json(raw_text: str) -> str:
+    """Safely extracts JSON object even if wrapped in markdown fences or extra text."""
+    if not raw_text:
+        return "{}"
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.IGNORECASE)
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    return match.group(0) if match else cleaned
 
 class NyayaRAGEngine:
     def __init__(self):
@@ -70,19 +81,16 @@ class NyayaRAGEngine:
 
     @observe(name="hybrid_retrieval")
     def hybrid_search(self, query: str, top_k: int = 4) -> List[dict]:
-        # 1. Semantic Search via FAISS
         query_vec = self.embed_model.encode([query], convert_to_numpy=True)
         faiss.normalize_L2(query_vec)
         _, faiss_indices = self.faiss_index.search(query_vec, k=8)
         faiss_ranks = {int(idx): rank for rank, idx in enumerate(faiss_indices[0]) if idx != -1}
 
-        # 2. Keyword Search via BM25
         tokenized_query = query.lower().split()
         bm25_scores = self.bm25.get_scores(tokenized_query)
         bm25_top_indices = np.argsort(bm25_scores)[::-1][:8]
         bm25_ranks = {int(idx): rank for rank, idx in enumerate(bm25_top_indices)}
 
-        # 3. Reciprocal Rank Fusion (RRF)
         rrf_scores = {}
         k_rrf = 60
         all_indices = set(faiss_ranks.keys()).union(set(bm25_ranks.keys()))
@@ -96,8 +104,7 @@ class NyayaRAGEngine:
             rrf_scores[idx] = score
 
         sorted_indices = sorted(rrf_scores.keys(), key=lambda x: rrf_scores[x], reverse=True)[:top_k]
-        retrieved = [self.chunks[idx] for idx in sorted_indices]
-        return retrieved
+        return [self.chunks[idx] for idx in sorted_indices]
 
     @observe(name="whisper_transcribe")
     def transcribe_audio(self, audio_file_path: str) -> str:
@@ -113,25 +120,19 @@ class NyayaRAGEngine:
         default_prompt = (
             "You are an expert Indian Legal AI Assistant specializing in Bharatiya Nyaya Sanhita (BNS) 2023 "
             "and Bharatiya Nagarik Suraksha Sanhita (BNSS) 2023, which replaced the IPC and CrPC on July 1, 2024.\n\n"
-            "CRITICAL RULES ON SECTION SELECTION:\n"
-            "1. NEVER copy repealed IPC section numbers (like 302, 304, 304A, 307, 376, 379, 380, 392, 420, 447, 506) into 'bns_section'. Put old numbers ONLY in 'ipc_equivalent'.\n"
-            "2. DO NOT add general 'Attempt' sections (like BNS 62) if the substantive offence or specific attempt section (like BNS 109 for Attempt to Murder, or BNS 63/65 for completed sexual offences) already applies.\n"
-            "3. HOMICIDE VS NEGLIGENCE DISTINCTION (STRICT): Never charge BNS 101 alone (it is only the definition of Murder). Apply BNS 103 for intentional Murder (Old IPC 302). Apply BNS 105 for Culpable Homicide not amounting to murder (Old IPC 304). Apply BNS 106 ONLY for Death by Rash or Negligent Act such as road accidents or medical negligence (Old IPC 304A)—NEVER apply BNS 106 to intentional attacks or fights.\n"
-            "4. THEFT VS ROBBERY DISTINCTION: If theft involves physical force, hurt, wrongful restraint, or fear of instant hurt/death (e.g., forcibly snatching items during a scuffle), apply Robbery under BNS 309 (Old IPC 390/392) instead of Simple Theft (BNS 303).\n"
-            "5. Always verify the NEW BNS 2023 section numbers from the retrieved context:\n"
-            "   * Sexual Offences / Rape: BNS 63, 64, 65 (Old IPC 376) | Assault/Outraging Modesty: BNS 74 (Old IPC 354)\n"
-            "   * Murder: BNS 103 (Old IPC 302) | Culpable Homicide: BNS 105 (Old IPC 304) | Death by Negligence: BNS 106 (Old IPC 304A) | Attempt to Murder: BNS 109 (Old IPC 307)\n"
-            "   * Voluntarily Causing Hurt: BNS 115 (Old IPC 323)\n"
-            "   * Theft: BNS 303 (Old IPC 379) | Theft in Dwelling House: BNS 305 (Old IPC 380)\n"
-            "   * Robbery: BNS 309 (Old IPC 392)\n"
-            "   * Cheating: BNS 318 (Old IPC 420)\n"
-            "   * Criminal Trespass / House-trespass: BNS 329 (Old IPC 447) | House-breaking by night: BNS 331 (Old IPC 457)\n"
-            "   * Criminal Intimidation: BNS 351 (Old IPC 506)\n"
-            "6. PARTY NAMES CONSISTENCY: Use the provided PETITIONER_NAME and RESPONDENT_NAME consistently in 'formal_facts_summary' unless the input text explicitly clarifies a different role (e.g., State as co-respondent).\n"
-            "7. SPECIAL ACTS DISCLAIMER RULE: This system covers general criminal laws (BNS/BNSS). If the facts involve a minor/child (under 18 years), cybercrime, cheque bounce, domestic violence, or caste-based atrocities, apply the relevant BNS sections AND explicitly include a short advisory note in 'reasoning' and 'relief_sought' stating that special statutes (such as POCSO Act 2012, IT Act 2000, NI Act 1881, or SC/ST Act) may also apply.\n"
-            "8. If mode is 'FIR_AUDIT', flag any repealed IPC sections applied after July 1, 2024, and point out overcharging or procedural lapses.\n"
-            "9. Write 'formal_facts_summary' and 'relief_sought' strictly in the requested 'target_language' (English or Hindi) using formal Indian court drafting terminology.\n"
-            "10. Return valid JSON matching the exact schema requested."
+            "CRITICAL RULES:\n"
+            "1. NEVER put repealed IPC numbers (302, 304, 304A, 307, 376, 379, 380, 392, 420, 421, 447, 506) in 'bns_section'. Put them ONLY in 'ipc_equivalent'.\n"
+            "2. CIVIL VS CRIMINAL DISPUTE (STRICT): If the facts show a purely civil breach of contract, unpaid business loan, or failure to repay borrowed money where partial instalments were paid and there was NO dishonest intention from inception (and no fraudulent concealment of property under BNS 321), DO NOT force-fit BNS 318, 316, or 321. Return an empty list [] for 'applicable_bns_sections' and state in 'formal_facts_summary' and 'relief_sought' that the remedy lies in a Civil Recovery Suit.\n"
+            "3. PRIVATE DEFENCE (SELF-DEFENCE): If a person causes harm or death while defending themselves or their family against an armed/lethal house-breaking attack, cite Right of Private Defence under BNS 34 & BNS 38 (Old IPC 96 & 100) rather than charging the defender with Murder (BNS 103).\n"
+            "4. DO NOT add general 'Attempt' (BNS 62) if a specific offence/attempt (BNS 109, 63, 65) already applies.\n"
+            "5. HOMICIDE VS NEGLIGENCE: Never charge BNS 101 alone (definition only). Use BNS 103 for intentional Murder (IPC 302), BNS 105 for Culpable Homicide (IPC 304), and BNS 106 ONLY for Death by Negligence/Accidents (IPC 304A)—NEVER for intentional attacks.\n"
+            "6. THEFT VS ROBBERY: If theft involves force or hurt, apply BNS 309 (Robbery, IPC 392) instead of BNS 303.\n"
+            "7. KEY BNS SECTIONS: Private Defence 34-44 | Rape 63-65 | Outraging Modesty 74 | Murder 103 | Culpable Homicide 105 | Negligence Death 106 | Attempt Murder 109 | Hurt 115 | Grievous Hurt 117-118 | Theft 303 | Snatching 304 | House Theft 305 | Extortion 308 | Robbery 309 | Breach of Trust 316 | Cheating 318 | Trespass 329 | Night House-breaking 331 | Intimidation 351.\n"
+            "8. Use PETITIONER_NAME and RESPONDENT_NAME consistently in 'formal_facts_summary'.\n"
+            "9. SPECIAL STATUTES NOTE: If facts involve a minor victim (POCSO Act), a juvenile accused under 18 (Juvenile Justice Act 2015), cybercrime (IT Act), cheque bounce (NI Act 138), or SC/ST atrocities, add a brief advisory note in 'reasoning' and 'relief_sought'.\n"
+            "10. If mode is 'FIR_AUDIT', validate any correct BNS sections already applied, flag repealed IPC sections applied post-July 1, 2024, point out overcharging, and flag BNSS procedural lapses (e.g., BNSS 173 free FIR copy / Zero FIR).\n"
+            "11. Write 'formal_facts_summary' and 'relief_sought' strictly in 'target_language' (English or Hindi).\n"
+            "12. Output ONLY a raw, valid JSON object matching the schema. Do NOT include markdown backticks or extra commentary."
         )
         try:
             prompt_obj = langfuse_client.get_prompt("nyayascan-legal-prompt")
@@ -149,22 +150,19 @@ class NyayaRAGEngine:
         respondent_name: str = ""
     ) -> LegalAnalysisResponse:
         retrieved_chunks = self.hybrid_search(user_input, top_k=4)
-        context_str = "\n\n".join([f"[Chunk {i+1}]\n{c['text']}" for i, c in enumerate(retrieved_chunks)])
+        context_str = "\n\n".join([f"[C{i+1}] {c['text'][:1200]}" for i, c in enumerate(retrieved_chunks)])
 
         system_prompt = self._get_system_prompt()
-        schema_json = json.dumps(LegalAnalysisResponse.model_json_schema(), indent=2)
+        schema_json = json.dumps(LegalAnalysisResponse.model_json_schema())
 
         user_prompt = (
-            f"MODE: {mode}\n"
-            f"TARGET_LANGUAGE: {target_language}\n"
-            f"PETITIONER_NAME: {petitioner_name}\n"
-            f"RESPONDENT_NAME: {respondent_name}\n\n"
-            f"RETRIEVED LEGAL CONTEXT:\n{context_str}\n\n"
-            f"CASE / FIR INPUT:\n{user_input}\n\n"
-            f"OUTPUT JSON SCHEMA:\n{schema_json}"
+            f"MODE: {mode} | LANG: {target_language} | PETITIONER: {petitioner_name} | RESPONDENT: {respondent_name}\n\n"
+            f"CONTEXT:\n{context_str}\n\n"
+            f"INPUT:\n{user_input}\n\n"
+            f"RETURN VALID JSON MATCHING THIS SCHEMA:\n{schema_json}"
         )
 
-        raw_json = "{}"
+        parsed_result = None
         last_error = None
 
         for model_name in GROQ_MODELS:
@@ -176,29 +174,24 @@ class NyayaRAGEngine:
                         {"role": "user", "content": user_prompt}
                     ],
                     temperature=0.1,
-                    max_tokens=2000,
-                    response_format={"type": "json_object"}
+                    max_tokens=2500
                 )
-                raw_json = response.choices[0].message.content or "{}"
+                raw_text = response.choices[0].message.content or "{}"
+                clean_json = extract_clean_json(raw_text)
+                parsed_result = LegalAnalysisResponse.model_validate_json(clean_json)
                 break
             except Exception as e:
                 last_error = e
                 continue
         else:
             raise last_error
-
-        parsed_result = LegalAnalysisResponse.model_validate_json(raw_json)
-
-        # Attach retrieved chunks for UI citation transparency
         parsed_result.retrieved_sources = [
             f"Source: {c.get('source', 'BNS/BNSS Bare Act')} | Page: {c.get('page', 'N/A')}\n{c['text']}"
             for c in retrieved_chunks
         ]
         return parsed_result
 
-
 if __name__ == "__main__":
     engine = NyayaRAGEngine()
-    sample_query = "A person broke the lock of a house at night and stole Rs. 50,000 cash."
-    res = engine.analyze_case(sample_query, mode="NEW_CASE", target_language="English")
+    res = engine.analyze_case("A person broke the lock of a house at night and stole Rs. 50,000 cash.")
     print(res.model_dump_json(indent=2))

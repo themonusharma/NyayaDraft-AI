@@ -26,20 +26,30 @@ engine = get_engine()
 
 def render_court_document_preview(result, court_name, petitioner_name, respondent_name, fir_number, police_station, place_name):
     sections_rows = ""
-    for sec in result.applicable_bns_sections:
-        sections_rows += (
-            f"<tr>"
-            f"<td style='border:1px solid #333; padding:8px;'><b>Sec. {sec.bns_section} BNS</b></td>"
-            f"<td style='border:1px solid #333; padding:8px;'>{sec.title}</td>"
-            f"<td style='border:1px solid #333; padding:8px;'>{sec.ipc_equivalent}</td>"
-            f"<td style='border:1px solid #333; padding:8px;'>{sec.reasoning}</td>"
-            f"</tr>"
+    if result.applicable_bns_sections:
+        for sec in result.applicable_bns_sections:
+            sections_rows += (
+                f"<tr>"
+                f"<td style='border:1px solid #333; padding:8px;'><b>Sec. {sec.bns_section} BNS</b></td>"
+                f"<td style='border:1px solid #333; padding:8px;'>{sec.title}</td>"
+                f"<td style='border:1px solid #333; padding:8px;'>{sec.ipc_equivalent}</td>"
+                f"<td style='border:1px solid #333; padding:8px;'>{sec.reasoning}</td>"
+                f"</tr>"
+            )
+    else:
+        sections_rows = (
+            "<tr><td colspan='4' style='border:1px solid #333; padding:8px; text-align:center;'>"
+            "<i>No Criminal Offence under BNS 2023 (Purely Civil / Contractual Dispute)</i></td></tr>"
         )
 
     sub_heading = (
         f"APPLICATION U/S 175(3) / 528 BNSS FOR SECTION ALTERATION / BAIL<br>IN {fir_number}<br>P.S.: {police_station}"
         if result.mode == "FIR_AUDIT"
-        else "CRIMINAL COMPLAINT / APPLICATION U/S 175(3) BNSS<br>CASE NO. _________ OF 2026"
+        else (
+            "CRIMINAL COMPLAINT / APPLICATION U/S 175(3) BNSS<br>CASE NO. _________ OF 2026"
+            if result.applicable_bns_sections
+            else "CIVIL RECOVERY SUIT / LEGAL NOTICE<br>SUIT NO. _________ OF 2026"
+        )
     )
 
     audit_block = ""
@@ -55,9 +65,9 @@ def render_court_document_preview(result, court_name, petitioner_name, responden
         "box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin-top:12px; margin-bottom:18px;'>"
         f"<h3 style='text-align:center; margin-bottom:4px; text-transform:uppercase;'>{court_name}</h3>"
         f"<p style='text-align:right; font-weight:bold; font-size:14px;'>{sub_heading}</p>"
-        f"<p><b>IN THE MATTER OF:</b><br><br><b>{petitioner_name}</b><br>... PETITIONER / APPLICANT</p>"
+        f"<p><b>IN THE MATTER OF:</b><br><br><b>{petitioner_name}</b><br>... PETITIONER / PLAINTIFF</p>"
         "<p style='text-align:center; font-weight:bold;'>VERSUS</p>"
-        f"<p><b>{respondent_name}</b><br>... RESPONDENT / ACCUSED</p>"
+        f"<p><b>{respondent_name}</b><br>... RESPONDENT / DEFENDANT</p>"
         "<p style='margin-top:18px;'><b>APPLICABLE BHARATIYA NYAYA SANHITA (BNS) 2023 PROVISIONS:</b></p>"
         "<table style='width:100%; border-collapse:collapse; font-size:14px; margin-bottom:16px;'>"
         "<thead><tr style='background-color:#f2f2f2;'>"
@@ -75,7 +85,7 @@ def render_court_document_preview(result, court_name, petitioner_name, responden
         f"<p style='text-align:justify;'>{result.relief_sought}</p>"
         "<div style='display:flex; justify-content:space-between; margin-top:32px; font-weight:bold;'>"
         f"<div>PLACE: {place_name.upper()}<br>DATE: {datetime.now().strftime('%d-%m-%Y')}</div>"
-        "<div style='text-align:right;'>PETITIONER / APPLICANT<br>THROUGH COUNSEL<br><br>ADVOCATE</div>"
+        "<div style='text-align:right;'>PETITIONER / PLAINTIFF<br>THROUGH COUNSEL<br><br>ADVOCATE</div>"
         "</div></div>"
     )
     st.markdown(html_preview, unsafe_allow_html=True)
@@ -87,8 +97,15 @@ def render_results_section(result, key_prefix):
         st.error(f"**FIR Section Audit Findings:**\n\n{result.fir_audit_findings}")
 
     st.markdown("### Applicable BNS Sections & IPC Mapping")
-    for sec in result.applicable_bns_sections:
-        st.info(f"**BNS Section {sec.bns_section}: {sec.title}** ({sec.ipc_equivalent})\n\n{sec.reasoning}")
+    if result.applicable_bns_sections:
+        for sec in result.applicable_bns_sections:
+            st.info(f"**BNS Section {sec.bns_section}: {sec.title}** ({sec.ipc_equivalent})\n\n{sec.reasoning}")
+    else:
+        st.warning(
+            "**Civil Dispute Detected (No Criminal Offence under BNS 2023):**\n\n"
+            "Based on the facts provided, there is no criminal offence (such as Cheating u/s 318 or Concealment u/s 321 BNS). "
+            "The appropriate legal remedy is a **Civil Suit for Recovery**."
+        )
 
     if result.retrieved_sources:
         with st.expander("View Retrieved BNS/BNSS Source Citations (Anti-Hallucination Grounding)"):
@@ -115,7 +132,6 @@ def render_results_section(result, key_prefix):
 st.title("NyayaDraft-AI: Bilingual BNS Legal Drafter & FIR Section Auditor")
 st.caption("Powered by Hybrid RAG (FAISS + BM25 + RRF), Groq LLM, Whisper Voice & Langfuse Observability")
 
-# Sidebar for Court Case Metadata
 with st.sidebar:
     st.header("Court & Party Details")
     target_lang = st.selectbox("Output Draft Language", ["English", "Hindi"])
@@ -128,7 +144,6 @@ with st.sidebar:
 
 tab1, tab2 = st.tabs(["New Case Drafter", "FIR Section Auditor"])
 
-# TAB 1: NEW CASE DRAFTER
 with tab1:
     st.subheader("Draft a New Case Petition (Text or Voice Input)")
     col1, col2 = st.columns([3, 1])
@@ -170,7 +185,6 @@ with tab1:
     if "new_case_result" in st.session_state:
         render_results_section(st.session_state["new_case_result"], "Petition")
 
-# TAB 2: FIR SECTION AUDITOR
 with tab2:
     st.subheader("Audit Police FIR for Wrong / Obsolete IPC Sections")
     uploaded_fir = st.file_uploader("Upload FIR PDF (Optional)", type=["pdf"])
